@@ -1,20 +1,19 @@
+# llamaR 0.2.5
+
+* Engine updated to upstream llama.cpp (expanded architectures, incl. Qwen3.5).
+* Multimodal (vision/OCR) support via the mtmd subsystem (`llama_mtmd_load`, `llama_image_load`, `llama_image_eval`, `llama_gen_begin_at`).
+* Tool calling via chat templates with structured output parsing (`llama_chat_build`, `llama_chat_parse`).
+* Anthropic Messages API server (`llama_serve_anthropic`) for local models — runs Claude Code against a local model.
+* `llama_serve_anthropic()` optional vision: `vision_model_path` + `mmproj_path` enable a caption-then-reason pipeline (a vision model describes images, the text model answers).
+* `enable_thinking` argument on `llama_chat_build()` / `llama_serve_anthropic()` to toggle hybrid thinking models' reasoning.
+
+---
+
 # llamaR 0.2.4
 
-## Streaming generation
-
 * `llama_gen_begin()` / `llama_gen_next()` / `llama_gen_end()` — token-by-token generation matching `llama_generate()` output, with valid-UTF-8 chunks.
-
-## OpenAI-compatible server
-
 * `llama_serve_openai()` — serve a local GGUF model over an OpenAI-compatible HTTP API (`/v1/models`, `/v1/chat/completions`, streaming and blocking) via the optional `drogonR` package.
-
-## ellmer integration
-
 * `chat_llamar()` — returns an `ellmer::Chat` backed by a local model, connecting to a running server (`base_url=`) or spawning one (`model_path=`); `chat_llamar_stop()` stops a spawned server.
-
-## Bug fixes
-
-* Long prompts no longer abort: prefill is now split into `llama_n_batch()`-sized chunks (was `GGML_ASSERT(n_tokens_all <= cparams.n_batch)`).
 
 ---
 
@@ -29,10 +28,6 @@
 * `llama_n_threads()` / `llama_n_threads_batch()` — read back thread counts set via `llama_set_threads()`.
 * `llama_pooling_type()` — pooling type of the context as a string (`"none"`, `"mean"`, `"cls"`, `"last"`, `"rank"`).
 
-## Bug fixes
-
-* Fixed macOS compilation error: removed `fflush` macro from `r_llama_compat.h`
-  that broke `std::fflush` in `<fstream>` (Apple clang / libc++).
 
 ## Logits
 
