@@ -22,6 +22,7 @@
 // The marker string (r_mtmd_marker) is what must appear in the prompt where the
 // image should be injected (e.g. "<__media__>").
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,22 @@
 #ifdef length
 #undef length
 #endif
+
+#include "r_llama_ptr.h"    // type-checked externalptr arguments
+#include "r_llama_throw.h"  // llamar_error(): throws instead of longjmp-ing
+
+static inline mtmd_context * llamar_mtmd_ctx_arg(SEXP x) {
+    return (mtmd_context *) llamar_ptr_arg(x, "mtmd context");
+}
+
+// Throwing counterparts, for r_mtmd_eval: it owns a unique_ptr, so a longjmp
+// past it would leak the chunks. See the two flavours in r_llama_ptr.h.
+static inline mtmd_context * llamar_mtmd_ctx_arg_throw(SEXP x) {
+    return (mtmd_context *) llamar_ptr_arg_throw(x, "mtmd context");
+}
+static inline mtmd_bitmap * llamar_bitmap_arg_throw(SEXP x) {
+    return (mtmd_bitmap *) llamar_ptr_arg_throw(x, "bitmap");
+}
 
 // Logging verbosity shared with r_llama_interface.cpp's scheme (0 silent ..
 // 3 verbose). We keep an independent copy here; mtmd routes through its own
@@ -77,8 +94,7 @@ static void mtmd_bitmap_finalizer(SEXP x) {
 
 extern "C" SEXP r_mtmd_init(SEXP r_model, SEXP r_mmproj_path,
                             SEXP r_n_threads, SEXP r_use_gpu) {
-    llama_model * model = (llama_model *) R_ExternalPtrAddr(r_model);
-    if (!model) Rf_error("llamaR: invalid model pointer");
+    llama_model * model = (llama_model *) llamar_ptr_arg(r_model, "model");
 
     const char * mmproj = CHAR(STRING_ELT(r_mmproj_path, 0));
     const int n_threads = Rf_asInteger(r_n_threads);
@@ -105,14 +121,12 @@ extern "C" SEXP r_mtmd_init(SEXP r_model, SEXP r_mmproj_path,
 }
 
 extern "C" SEXP r_mtmd_support_vision(SEXP r_mctx) {
-    mtmd_context * mctx = (mtmd_context *) R_ExternalPtrAddr(r_mctx);
-    if (!mctx) Rf_error("llamaR: invalid mtmd context pointer");
+    mtmd_context * mctx = llamar_mtmd_ctx_arg(r_mctx);
     return Rf_ScalarLogical(mtmd_support_vision(mctx));
 }
 
 extern "C" SEXP r_mtmd_support_audio(SEXP r_mctx) {
-    mtmd_context * mctx = (mtmd_context *) R_ExternalPtrAddr(r_mctx);
-    if (!mctx) Rf_error("llamaR: invalid mtmd context pointer");
+    mtmd_context * mctx = llamar_mtmd_ctx_arg(r_mctx);
     return Rf_ScalarLogical(mtmd_support_audio(mctx));
 }
 
@@ -130,8 +144,7 @@ extern "C" SEXP r_mtmd_set_verbosity(SEXP r_level) {
 // ============================================================
 
 extern "C" SEXP r_mtmd_bitmap_from_file(SEXP r_mctx, SEXP r_path) {
-    mtmd_context * mctx = (mtmd_context *) R_ExternalPtrAddr(r_mctx);
-    if (!mctx) Rf_error("llamaR: invalid mtmd context pointer");
+    mtmd_context * mctx = llamar_mtmd_ctx_arg(r_mctx);
 
     const char * path = CHAR(STRING_ELT(r_path, 0));
     mtmd_bitmap * bmp = mtmd_helper_bitmap_init_from_file(mctx, path);
@@ -151,12 +164,10 @@ extern "C" SEXP r_mtmd_bitmap_from_file(SEXP r_mctx, SEXP r_path) {
 
 extern "C" SEXP r_mtmd_eval(SEXP r_mctx, SEXP r_lctx, SEXP r_prompt,
                             SEXP r_bitmap, SEXP r_n_past) {
-    mtmd_context  * mctx = (mtmd_context *)  R_ExternalPtrAddr(r_mctx);
-    llama_context * lctx = (llama_context *) R_ExternalPtrAddr(r_lctx);
-    mtmd_bitmap   * bmp  = (mtmd_bitmap *)   R_ExternalPtrAddr(r_bitmap);
-    if (!mctx) Rf_error("llamaR: invalid mtmd context pointer");
-    if (!lctx) Rf_error("llamaR: invalid llama context pointer");
-    if (!bmp)  Rf_error("llamaR: invalid bitmap pointer");
+    LLAMAR_ENTRYPOINT_BEGIN
+    mtmd_context  * mctx = llamar_mtmd_ctx_arg_throw(r_mctx);
+    llama_context * lctx = (llama_context *) llamar_ptr_arg_throw(r_lctx, "llama context");
+    mtmd_bitmap   * bmp  = llamar_bitmap_arg_throw(r_bitmap);
 
     const char * prompt = CHAR(STRING_ELT(r_prompt, 0));
     const llama_pos n_past_in = (llama_pos) Rf_asInteger(r_n_past);
@@ -168,33 +179,38 @@ extern "C" SEXP r_mtmd_eval(SEXP r_mctx, SEXP r_lctx, SEXP r_prompt,
 
     const mtmd_bitmap * bitmaps[1] = { bmp };
 
-    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-    if (!chunks) Rf_error("llamaR: failed to allocate mtmd input chunks");
+    // RAII: llamar_error() below unwinds by throwing, so the chunks must be
+    // owned by something with a destructor rather than freed by hand.
+    struct chunks_deleter {
+        void operator()(mtmd_input_chunks * c) const { mtmd_input_chunks_free(c); }
+    };
+    std::unique_ptr<mtmd_input_chunks, chunks_deleter> chunks(mtmd_input_chunks_init());
+    if (!chunks) llamar_error("llamaR: failed to allocate mtmd input chunks");
 
-    int32_t tok = mtmd_tokenize(mctx, chunks, &text, bitmaps, 1);
+    int32_t tok = mtmd_tokenize(mctx, chunks.get(), &text, bitmaps, 1);
     if (tok != 0) {
-        mtmd_input_chunks_free(chunks);
         if (tok == 1) {
-            Rf_error("llamaR: number of media markers in prompt does not match "
-                     "number of images (expected exactly one '%s')",
-                     mtmd_default_marker());
+            llamar_error("llamaR: number of media markers in prompt does not match "
+                         "number of images (expected exactly one '%s')",
+                         mtmd_default_marker());
         }
-        Rf_error("llamaR: mtmd_tokenize failed (image preprocessing error, code %d)", (int) tok);
+        llamar_error("llamaR: mtmd_tokenize failed (image preprocessing error, code %d)", (int) tok);
     }
 
     const int32_t n_batch = (int32_t) llama_n_batch(lctx);
     llama_pos new_n_past = n_past_in;
 
-    int32_t ev = mtmd_helper_eval_chunks(mctx, lctx, chunks,
+    int32_t ev = mtmd_helper_eval_chunks(mctx, lctx, chunks.get(),
                                          /*n_past*/ n_past_in,
                                          /*seq_id*/ 0,
                                          n_batch,
                                          /*logits_last*/ true,
                                          &new_n_past);
-    mtmd_input_chunks_free(chunks);
+    chunks.reset();
     if (ev != 0) {
-        Rf_error("llamaR: mtmd_helper_eval_chunks failed (code %d)", (int) ev);
+        llamar_error("llamaR: mtmd_helper_eval_chunks failed (code %d)", (int) ev);
     }
 
     return Rf_ScalarInteger((int) new_n_past);
+    LLAMAR_ENTRYPOINT_END
 }
