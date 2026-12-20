@@ -18,8 +18,10 @@
 
 #include "r_llama_ptr.h"    // type-checked externalptr arguments
 #include "r_llama_throw.h"  // llamar_error(): throws instead of longjmp-ing
+#include "r_grammar_timing.h"
 
 #include "llama.h"
+#include "llama-cpp.h"
 #include "llama-ext.h"  // [llamaR] llama_get_memory_breakdown (master moved it here)
 // [llamaR] llama_context::get_cparams(), to report the flash-attention type a
 // context actually resolved to. There is no public getter for it in llama.h.
@@ -156,6 +158,7 @@ struct llama_gen_state {
     const llama_vocab *  vocab = NULL;   // borrowed
     llama_sampler *      smpl  = NULL;   // owned, freed by finalizer
     int                  n_remaining = 0;
+    llama_token          last_token = LLAMA_TOKEN_NULL;
     bool                 done  = false;
     std::string          utf8_buf;       // bytes of an incomplete trailing UTF-8 char
 };
@@ -312,6 +315,51 @@ static void llamar_model_params_from_sexp(struct llama_model_params & mparams,
         devs.push_back(nullptr);  // NULL-terminated
         mparams.devices = devs.data();
     }
+}
+
+// Plan the server graph with dummy buffers. Rows follow llama_backend_devices().
+extern "C" SEXP r_llama_vram_plan(SEXP path, SEXP layers, SEXP split, SEXP n_ctx, SEXP ubatch) {
+    LLAMAR_ENTRYPOINT_BEGIN
+    ensure_backend_init();
+    const int n = (int) ggml_backend_dev_count();
+    SEXP out = PROTECT(Rf_allocMatrix(REALSXP, n, 4));
+    double * values = REAL(out);
+    for (int i = 0; i < 4*n; ++i) values[i] = 0;
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = INTEGER(layers)[0];
+    mp.split_mode = (enum llama_split_mode) INTEGER(split)[0];
+    mp.no_alloc = true;
+    mp.use_mmap = false;
+    llama_model_ptr model(llama_model_load_from_file(CHAR(STRING_ELT(path, 0)), mp));
+    if (!model) llamar_error("VRAM check: failed to read model metadata");
+    auto cp = llama_context_default_params();
+    cp.n_ctx = INTEGER(n_ctx)[0];
+    cp.n_batch = 2048;
+    cp.n_ubatch = INTEGER(ubatch)[0];
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cp.kv_unified = false;
+    cp.swa_full = false;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!ctx) llamar_error("VRAM check: failed to plan the context");
+    for (const auto & [buft, bytes] : llama_get_memory_breakdown(ctx.get())) {
+        if (ggml_backend_buft_is_host(buft) || !bytes.total()) continue;
+        auto dev = ggml_backend_buft_get_device(buft);
+        int i = 0;
+        while (i < n && ggml_backend_dev_get(i) != dev) ++i;
+        if (i == n) llamar_error("VRAM check: cannot identify device for %s", ggml_backend_buft_name(buft));
+        values[i]       += bytes.model;
+        values[i + n]   += bytes.context;
+        values[i + 2*n] += bytes.compute;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (values[i] + values[i+n] + values[i+2*n] == 0) continue;
+        size_t available = 0, total = 0;
+        ggml_backend_dev_memory(ggml_backend_dev_get(i), &available, &total);
+        values[i + 3*n] = (double) available;
+    }
+    UNPROTECT(1);
+    return out;
+    LLAMAR_ENTRYPOINT_END
 }
 
 extern "C" SEXP r_llama_load_model(SEXP r_path, SEXP r_n_gpu_layers, SEXP r_devices,
@@ -602,17 +650,24 @@ extern "C" SEXP r_llama_detokenize(SEXP r_ctx, SEXP r_tokens) {
 // Generate: prompt → encode → decode loop → text
 // ============================================================
 
-// Add a grammar sampler to the chain. If trigger patterns/tokens are supplied
+extern "C" SEXP r_llama_grammar_times() {
+    SEXP result = PROTECT(Rf_allocVector(REALSXP, 2));
+    REAL(result)[0] = llamar_timing::build_s;
+    REAL(result)[1] = llamar_timing::compile_s;
+    UNPROTECT(1);
+    return result;
+}
+
+// Construct a grammar sampler. If trigger patterns/tokens are supplied
 // (from llama_chat_build for lazy formats like Mistral/Ministral), use the
 // lazy-patterns sampler so the grammar only constrains output after a trigger
 // (e.g. [TOOL_CALLS]); otherwise use the plain grammar sampler. r_trig_pat /
 // r_trig_tok may be NULL or empty for non-lazy grammars.
-static void llamar_add_grammar_sampler(llama_sampler * smpl,
+static llama_sampler * llamar_make_grammar_sampler(
                                        const llama_vocab * vocab,
                                        const char * grammar,
                                        SEXP r_trig_pat, SEXP r_trig_tok) {
-    if (!grammar || strlen(grammar) == 0) return;
-
+    llamar_timing::timer timing{llamar_timing::compile_s};
     const int n_pat = Rf_isNull(r_trig_pat) ? 0 : (int) Rf_length(r_trig_pat);
     const int n_tok = Rf_isNull(r_trig_tok) ? 0 : (int) Rf_length(r_trig_tok);
 
@@ -621,8 +676,7 @@ static void llamar_add_grammar_sampler(llama_sampler * smpl,
     // for lazy grammars; a non-lazy grammar must constrain from the first token
     // and so falls through to the plain grammar sampler.
     if (n_pat == 0 && n_tok == 0) {
-        llama_sampler_chain_add(smpl, llama_sampler_init_grammar(vocab, grammar, "root"));
-        return;
+        return llama_sampler_init_grammar(vocab, grammar, "root");
     }
 
     std::vector<const char *> patterns;
@@ -635,10 +689,10 @@ static void llamar_add_grammar_sampler(llama_sampler * smpl,
     for (int i = 0; i < n_tok; i++) {
         tokens.push_back((llama_token) INTEGER(r_trig_tok)[i]);
     }
-    llama_sampler_chain_add(smpl, llama_sampler_init_grammar_lazy_patterns(
+    return llama_sampler_init_grammar_lazy_patterns(
         vocab, grammar, "root",
         patterns.data(), patterns.size(),
-        tokens.data(), tokens.size()));
+        tokens.data(), tokens.size());
 }
 
 // ============================================================
@@ -877,7 +931,22 @@ static void llamar_build_sampler_chain(llama_sampler * smpl,
                                        uint32_t seed,
                                        const char * grammar,
                                        SEXP r_trig_pat, SEXP r_trig_tok) {
-    llamar_add_grammar_sampler(smpl, vocab, grammar, r_trig_pat, r_trig_tok);
+    if (grammar && *grammar) {
+        // Every caller hands us a newly allocated chain. Never insert a null
+        // sampler: chain_add stores it verbatim and apply dereferences it.
+        llama_sampler * constraint = nullptr;
+        try {
+            constraint = llamar_make_grammar_sampler(vocab, grammar, r_trig_pat, r_trig_tok);
+        } catch (...) {
+            llama_sampler_free(smpl);
+            throw;
+        }
+        if (!constraint) {
+            llama_sampler_free(smpl);
+            llamar_error("llamaR: invalid GBNF grammar: cannot initialize sampler. Check the root rule and tool schema patterns.");
+        }
+        llama_sampler_chain_add(smpl, constraint);
+    }
 
     if (!p.logit_bias.empty()) {
         llama_sampler_chain_add(smpl, llama_sampler_init_logit_bias(
@@ -1389,6 +1458,26 @@ extern "C" SEXP r_llama_gen_begin_at(SEXP r_ctx, SEXP r_n_past,
     LLAMAR_ENTRYPOINT_END
 }
 
+// The HTTP server yields to drogonR between prompt batches so a disconnected
+// client does not keep the slot for the remainder of a long prompt.
+extern "C" SEXP r_llama_prefill_batch(SEXP r_ctx, SEXP r_tokens) {
+    LLAMAR_ENTRYPOINT_BEGIN
+    llama_context * ctx = llamar_ctx_arg_throw(r_ctx);
+    if (TYPEOF(r_tokens) != INTSXP || XLENGTH(r_tokens) < 1 ||
+        XLENGTH(r_tokens) > llama_n_batch(ctx)) {
+        llamar_error("llamaR: invalid prefill batch");
+    }
+    llama_batch batch = llama_batch_get_one(INTEGER(r_tokens), Rf_length(r_tokens));
+    if (llama_decode(ctx, batch) != 0) llamar_error("llamaR: prefill failed");
+    llama_synchronize(ctx); // charge GPU work to prefill, not the first sample
+    return R_NilValue;
+    LLAMAR_ENTRYPOINT_END
+}
+
+extern "C" SEXP r_llama_last_token(SEXP r_state) {
+    return Rf_ScalarInteger(llamar_gen_state_arg(r_state)->last_token);
+}
+
 // One generation step. Returns a length-1 character vector with the next
 // chunk of text (possibly ""), or NULL when generation is finished (EOG
 // reached or token budget exhausted). Holds back an incomplete trailing
@@ -1402,6 +1491,7 @@ extern "C" SEXP r_llama_gen_next(SEXP r_state) {
     }
 
     llama_token tok = llama_sampler_sample(st->smpl, st->ctx, -1);
+    st->last_token = tok; // retain EOG for the optional diagnostic trace too
     if (llama_vocab_is_eog(st->vocab, tok)) {
         st->done = true;
         return R_NilValue;
@@ -3715,6 +3805,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"r_llama_time_us",               (DL_FUNC) &r_llama_time_us,               0},
     {"r_llama_numa_init",             (DL_FUNC) &r_llama_numa_init,             1},
     {"r_llama_backend_devices",       (DL_FUNC) &r_llama_backend_devices,       0},
+    {"r_llama_vram_plan",             (DL_FUNC) &r_llama_vram_plan,             5},
     {"r_llama_load_model",            (DL_FUNC) &r_llama_load_model,            6},
     {"r_llama_load_model_from_splits",(DL_FUNC) &r_llama_load_model_from_splits,6},
     {"r_llama_split_path",            (DL_FUNC) &r_llama_split_path,            3},
@@ -3790,6 +3881,9 @@ static const R_CallMethodDef CallEntries[] = {
     {"r_llama_generate",              (DL_FUNC) &r_llama_generate,               9},
     {"r_llama_gen_begin",             (DL_FUNC) &r_llama_gen_begin,              8},
     {"r_llama_gen_begin_at",          (DL_FUNC) &r_llama_gen_begin_at,           8},
+    {"r_llama_grammar_times",         (DL_FUNC) &r_llama_grammar_times,         0},
+    {"r_llama_prefill_batch",         (DL_FUNC) &r_llama_prefill_batch,         2},
+    {"r_llama_last_token",            (DL_FUNC) &r_llama_last_token,            1},
     {"r_llama_gen_next",              (DL_FUNC) &r_llama_gen_next,              1},
     {"r_llama_gen_end",               (DL_FUNC) &r_llama_gen_end,               1},
     {"r_llama_generate_batch",        (DL_FUNC) &r_llama_generate_batch,         7},
